@@ -13,6 +13,10 @@ enum htp_status {
     HTP_STATUS_VTCM_TOO_SMALL = 5,
 };
 
+// Bit flag encoded in htp_iface_hwinfo's n_hmx out-param (upper 16 bits) when
+// an HMX unit lacks hardware FP16 datapath support (INT8-only HMX on some v73 SoCs).
+#define HTP_HWINFO_HMX_NO_FP16 (1u << 16)
+
 // First set of values must match the ggml_type.
 // Duplicated here because we can't include full ggml.h in the htp build.
 // We have some static_asserts in the cpp code to ensure things are in sync.

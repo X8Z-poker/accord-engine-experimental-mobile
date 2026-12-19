@@ -86,6 +86,7 @@ struct htp_context {
     int                    thread_prio;
 
     bool                   hmx_enabled;
+    bool                   hmx_fp16;
     bool                   etm;
     uint32_t               profiler;
 

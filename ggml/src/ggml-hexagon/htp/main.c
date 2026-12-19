@@ -439,6 +439,65 @@ static const struct htp_power_profile htp_power_profiles[HTP_POWER_MODE_COUNT] =
 
 #undef HTP_POWER_PROFILE_ENTRY
 
+#if defined(__HVX_ARCH__) && __HVX_ARCH__ <= 73
+static void htp_probe_hmx_fp16_worker(const htp_thread_t * th, void * data) {
+    (void) th;
+    uint8_t * const base = (uint8_t *) data;
+    asm volatile("bias = mxmem2(%0)\n" :: "r"((unsigned int) (uintptr_t) (base + 0)) : "memory");
+    asm volatile("mxclracc.hf\n" ::: "memory");
+    asm volatile(
+        "{\n"
+        "    activation.hf = mxmem(%1, %0):deep\n"
+        "    weight.hf = mxmem(%2, %0)\n"
+        "}\n"
+        :: "r"(2047u), "r"((unsigned int) (uintptr_t) (base + 2048)),
+           "r"((unsigned int) (uintptr_t) (base + 4096))
+        : "memory");
+    asm volatile("mxmem(%0, %1):after.hf = acc\n"
+                 :: "r"((unsigned int) (uintptr_t) (base + 6144)), "r"(0u)
+                 : "memory");
+}
+
+// One-tile FP16 HMX probe (32x32 ones * ones == 32.0 / 0x5000) run after HMX power-up
+// to detect INT8-only HMX silicon on some v73 SoCs (e.g. SM8735, SM8635, SM7675, SM7750).
+static bool htp_probe_hmx_fp16_session(struct htp_context * ctx) {
+    if (!ctx->hmx_queue || !ctx->vtcm_base || ctx->vtcm_size < 8192) {
+        return true;
+    }
+    vtcm_acquire(ctx);
+    uint8_t * const     base = ctx->vtcm_base;
+    volatile uint16_t * sc   = (volatile uint16_t *) (base + 0);
+    volatile uint16_t * a    = (volatile uint16_t *) (base + 2048);
+    volatile uint16_t * w    = (volatile uint16_t *) (base + 4096);
+    volatile uint16_t * o    = (volatile uint16_t *) (base + 6144);
+
+    for (int i = 0; i < 32; ++i) {
+        sc[2 * i + 0] = 0x3c00u; // scale = 1.0f16
+        sc[2 * i + 1] = 0x0000u; // bias  = 0.0f16
+    }
+    for (int i = 64; i < 128; ++i) {
+        sc[i] = 0x0000u;
+    }
+    for (int i = 0; i < 1024; ++i) {
+        a[i] = 0x3c00u;
+        w[i] = 0x3c00u;
+        o[i] = 0x0000u;
+    }
+    asm volatile("syncht" ::: "memory");
+
+    hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(htp_probe_hmx_fp16_worker, base));
+    hmx_queue_pop(ctx->hmx_queue);
+
+    // 32 * (1.0 * 1.0) == 32.0 (IEEE FP16 0x5000)
+    const bool has_fp16 = (o[0] == 0x5000u);
+
+    hmx_queue_signal(ctx->hmx_queue, HMX_QUEUE_SUSPEND);
+    hmx_queue_pop(ctx->hmx_queue);
+    vtcm_release(ctx);
+    return has_fp16;
+}
+#endif
+
 AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp_queue_id, uint32_t n_hvx, uint32_t n_hmx, uint64_t vtcm_size, uint64_t max_vmem, uint32_t power_mode) {
     struct htp_handle * h = (struct htp_handle *) handle;
     if (!h) {
@@ -694,12 +753,16 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
     ctx->hvx_queue = work_queue_init(wq_ptr, n_hvx, WORK_QUEUE_STACK_SIZE, ctx->dma, ctx->trace);
 
     ctx->hmx_enabled = n_hmx;
+    ctx->hmx_fp16    = true;
     ctx->hmx_queue   = NULL;
     if (n_hmx) {
         void * hmx_ptr = (void *) ((uintptr_t) block + offset_hmx);
         ctx->hmx_queue = hmx_queue_init(hmx_ptr, HMX_QUEUE_CAPACITY, HMX_QUEUE_STACK_SIZE, ctx->vtcm_rctx, ctx->dma, ctx->trace);
+#if defined(__HVX_ARCH__) && __HVX_ARCH__ <= 73
+        ctx->hmx_fp16 = htp_probe_hmx_fp16_session(ctx);
+#endif
     }
-    FARF(HIGH, "HMX %s (n_hmx=%d)", ctx->hmx_enabled ? "enabled" : "disabled", n_hmx);
+    FARF(HIGH, "HMX %s (n_hmx=%d, fp16=%d)", ctx->hmx_enabled ? "enabled" : "disabled", n_hmx, (int) ctx->hmx_fp16);
 
     void * dp_ptr  = (void *) ((uintptr_t) block + offset_dma_proxy);
     ctx->dma_proxy = dma_proxy_init(dp_ptr, DMA_PROXY_CAPACITY, DMA_PROXY_STACK_SIZE, ctx->dma, ctx->trace);
@@ -797,7 +860,7 @@ AEEResult htp_iface_stop(remote_handle64 handle) {
 }
 
 AEEResult htp_iface_hwinfo(remote_handle64 handle, uint32_t * n_threads, uint32_t * n_hvx, uint32_t * n_hmx, uint64_t * vtcm_size) {
-    (void)handle;
+    struct htp_handle * h = (struct htp_handle *) handle;
     if (!n_threads || !n_hvx || !n_hmx || !vtcm_size) {
         return AEE_EBADPARM;
     }
@@ -822,6 +885,9 @@ AEEResult htp_iface_hwinfo(remote_handle64 handle, uint32_t * n_threads, uint32_
     *n_threads = n_threads_val;
     *n_hvx     = n_hvx_val;
     *n_hmx     = 1;
+    if (h && h->ctx && !h->ctx->hmx_fp16) {
+        *n_hmx |= HTP_HWINFO_HMX_NO_FP16;
+    }
 
     *vtcm_size = vtcm_query_size();
 

@@ -329,6 +329,7 @@ struct ggml_hexagon_session {
     uint32_t n_threads   = 0;
     uint32_t n_hvx       = 0;
     uint32_t n_hmx       = 0;
+    bool     hmx_fp16    = true;
     uint64_t vtcm_size   = 0;
     size_t   max_vmem    = 0;
     uint32_t fence_seq   = 0;
@@ -398,6 +399,7 @@ const char * htp_session_name(const struct ggml_hexagon_session * sess) { return
 size_t       htp_session_vtcm_size(const struct ggml_hexagon_session * sess) { return htp_vtcm_usable_size(sess->vtcm_size); }
 uint32_t     htp_session_n_hvx(const struct ggml_hexagon_session * sess) { return sess->n_hvx; }
 uint32_t     htp_session_n_hmx(const struct ggml_hexagon_session * sess) { return sess->n_hmx; }
+bool         htp_session_hmx_fp16(const struct ggml_hexagon_session * sess) { return sess->n_hmx > 0 && sess->hmx_fp16; }
 uint32_t     htp_session_mdev_count(const struct ggml_hexagon_session * sess) { return sess->mdev.count; }
 
 // ** backend buffers
@@ -2441,7 +2443,10 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
             this->n_threads          = (std::min)((uint32_t) HTP_OP_MAX_NTHREADS, (uint32_t) hw_n_threads);
             const uint32_t max_n_hvx = (std::min)({this->n_threads - 1, (uint32_t) hw_n_hvx, (uint32_t) HTP_OP_MAX_NHVX});
             this->n_hvx              = opt_nhvx > 0 ? (uint32_t) (std::min)(opt_nhvx, (size_t) max_n_hvx) : max_n_hvx;
-            this->n_hmx              = (opt_nhmx != 0) ? (uint32_t)hw_n_hmx : 0;
+            const uint32_t hw_hmx_n  = (uint32_t) (hw_n_hmx & 0xFFFFu);
+            const bool     hw_fp16   = (hw_n_hmx & HTP_HWINFO_HMX_NO_FP16) == 0;
+            this->n_hmx              = (opt_nhmx != 0) ? hw_hmx_n : 0;
+            this->hmx_fp16           = (this->n_hmx > 0) && hw_fp16;
             this->vtcm_size          = (uint64_t)hw_vtcm_size;
             if (opt_vtcm_size > 0) {
                 if (opt_vtcm_size > hw_vtcm_size) {
@@ -2449,8 +2454,8 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
                 }
                 this->vtcm_size = opt_vtcm_size;
             }
-            GGML_LOG_INFO("ggml-hex: %s hwinfo: threads %u, hvx %u, hmx %u, vtcm %llu MB\n",
-                          this->c_name(), this->n_threads, this->n_hvx, this->n_hmx,
+            GGML_LOG_INFO("ggml-hex: %s hwinfo: threads %u, hvx %u, hmx %u (fp16 %d), vtcm %llu MB\n",
+                          this->c_name(), this->n_threads, this->n_hvx, this->n_hmx, (int) this->hmx_fp16,
                           (unsigned long long)(this->vtcm_size / (1024 * 1024)));
         } else {
             GGML_LOG_WARN("ggml-hex: %s failed to query hwinfo (0x%x), using defaults\n", this->c_name(), hw_err);
@@ -2458,6 +2463,7 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
             const uint32_t max_n_hvx = (std::min)(this->n_threads - 1, (uint32_t) HTP_OP_MAX_NHVX);
             this->n_hvx              = opt_nhvx > 0 ? (uint32_t) (std::min)(opt_nhvx, (size_t) max_n_hvx) : (std::min)(4u, max_n_hvx);
             this->n_hmx              = (opt_nhmx != 0) ? 1 : 0;
+            this->hmx_fp16           = (this->n_hmx > 0);
             this->vtcm_size          = opt_vtcm_size > 0 ? opt_vtcm_size : 8 * 1024 * 1024;
         }
         GGML_ASSERT(this->n_hvx > 0 && this->vtcm_size >= 2 * HTP_VTCM_GUARD_SIZE);
@@ -2541,6 +2547,19 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
     }
     this->valid_iface = true;
     GGML_LOG_INFO("ggml-hex: %s power mode: %s\n", this->c_name(), htp_power_mode_to_str(opt_power_mode));
+
+    // Re-query post-start hwinfo to pick up the DSP's HMX FP16 hardware probe result
+    if (this->n_hmx > 0) {
+        unsigned int post_threads = 0, post_hvx = 0, post_hmx = 0;
+        unsigned long long post_vtcm = 0;
+        if (htp_iface_hwinfo(this->handle, &post_threads, &post_hvx, &post_hmx, &post_vtcm) == 0) {
+            this->hmx_fp16 = (post_hmx & HTP_HWINFO_HMX_NO_FP16) == 0;
+            if (!this->hmx_fp16) {
+                GGML_LOG_INFO("ggml-hex: %s HMX FP16 probe failed (INT8-only HMX); routing FP16 HMX ops to HVX\n",
+                              this->c_name());
+            }
+        }
+    }
 
     if (opt_profile) {
         htp_iface_pmu_conf pmu_conf{};
@@ -2757,8 +2776,18 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
 
     // Cache only the solved/fused/lowered opnodes, not serialized opbatches.
     // Serialized batch caching breaks down on multi-split graphs and complicates buffer lifetime.
-    for (const auto & node : sess->cached_nodes) {
-        sess->enqueue_op(node);
+    try {
+        for (const auto & node : sess->cached_nodes) {
+            sess->enqueue_op(node);
+        }
+        // Map the buffers here: synchronize() cannot return a mapping error
+        sess->mmap_buffers();
+    } catch (const std::exception & exc) {
+        GGML_LOG_ERROR("ggml-hex: %s graph-compute failed: %s\n", sess->c_name(), exc.what());
+        // Drop the ops not yet queued and wait for the queued ones; a later graph retries the mapping
+        sess->op_batch->reset();
+        sess->flush_pending();
+        return GGML_STATUS_FAILED;
     }
 
     if (sess->last_error > HTP_STATUS_OK) {
@@ -4029,8 +4058,17 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
 
 #if defined(__ANDROID__)
     if (opt_arch < 75) {
-        opt_ndev = 1;
-        GGML_LOG_WARN("ggml-hex: forcing ndev to 1 for SoCs archs lower than v75.\n");
+        const char * str_hex_devices_env = getenv("GGML_HEXAGON_DEVICES");
+        const char * str_allow_v73_multi = getenv("GGML_HEXAGON_ALLOW_V73_MULTI");
+        const bool explicit_devices = (str_hex_devices_env && str_hex_devices_env[0] != '\0');
+        const bool allow_v73_multi  = (str_allow_v73_multi && atoi(str_allow_v73_multi) != 0);
+        if (opt_ndev > 1 && (explicit_devices || allow_v73_multi)) {
+            GGML_LOG_INFO("ggml-hex: allowing opt_ndev=%zu on Android v%d via explicit GGML_HEXAGON_DEVICES\n",
+                          opt_ndev, opt_arch);
+        } else if (opt_ndev > 1 || (!explicit_devices && !allow_v73_multi)) {
+            opt_ndev = 1;
+            GGML_LOG_WARN("ggml-hex: forcing ndev to 1 for SoCs archs lower than v75.\n");
+        }
     }
 #endif
 

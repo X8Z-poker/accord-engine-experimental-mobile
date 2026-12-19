@@ -259,7 +259,7 @@ static bool htp_flash_attn_is_hmx_eligible(
     const struct ggml_tensor * v,
     const struct ggml_tensor * sinks
 ) {
-    if (htp_session_n_hmx(sess) == 0 || opt_fa_select < 2) {
+    if (!htp_session_hmx_fp16(sess) || opt_fa_select < 2) {
         return false;
     }
 
@@ -651,7 +651,7 @@ static bool htp_kparams_solve_gated_delta_net(
     const size_t   vtcm_size      = htp_session_vtcm_size(sess);
 
     const bool can_use_hmx = (opt_gdn_select >= 2) &&
-                             (htp_session_n_hmx(sess) > 0) &&
+                             htp_session_hmx_fp16(sess) &&
                              (S_v % 64 == 0) &&
                              (n_tokens >= HTP_GDN_MIN_TOKENS) &&
                              (g->ne[0] == 1) &&
@@ -864,6 +864,7 @@ static bool htp_kparams_solve_hmx_mm(
     bool use_grouped = false;
     int act_hvx_selected = 0;
 
+    const bool     has_hmx_fp16    = htp_session_hmx_fp16(sess);
     const uint8_t  f16_kernel_type = (is_batched && !is_matmul_id) ? HTP_MM_KERNEL_HMX_F16_BATCHED : HTP_MM_KERNEL_HMX_F16_2D;
     uint8_t        kernel_type     = f16_kernel_type;
     const uint32_t min_k           = htp_hmx_w8a8_min_k((int) wtype);
@@ -872,6 +873,11 @@ static bool htp_kparams_solve_hmx_mm(
     if (is_tiled && htp_is_hmx_w8a8_weight_type((int) wtype) && allow_w8a8 &&
         ne00_padded >= (int) min_k && (ne00_padded % min_k) == 0) {
         kernel_type = (is_batched && !is_matmul_id) ? HTP_MM_KERNEL_HMX_W8A8_BATCHED : HTP_MM_KERNEL_HMX_W8A8_2D;
+    }
+
+    // Some v73 SoCs (e.g. SM8735, SM8635, SM7675, SM7750) have INT8-only HMX without FP16 support.
+    if (!has_hmx_fp16 && !htp_mm_kernel_is_hmx_w8a8(kernel_type)) {
+        return false;
     }
 
     // unscaled NVFP4/F8_E4M3 weights can overflow FP16 HMX accumulation
@@ -923,7 +929,7 @@ static bool htp_kparams_solve_hmx_mm(
         const uint8_t solve_ktype = htp_mm_kernel_is_hmx_w8a8(kernel_type) ? kernel_type : HTP_MM_KERNEL_HMX_F16_2D;
         if (is_glu) {
             if (!htp_mm_hmx_solve_2d_params_glu(solve_ktype, wtype, ne00_padded, ne01_padded, m_for_solver_padded, cost_m, n_hvx, pipeline, aligned_tile_size, res_out_elem_size, scale_size, norm_size, vtcm_budget, &m_chunk, &n_chunk, &act_hvx_selected, &vtcm_size)) {
-                if (htp_mm_kernel_is_hmx_w8a8(kernel_type) && !(needs_scale && !has_fused_scale)) {
+                if (has_hmx_fp16 && htp_mm_kernel_is_hmx_w8a8(kernel_type) && !(needs_scale && !has_fused_scale)) {
                     kernel_type = HTP_MM_KERNEL_HMX_F16_2D;
                     if (!htp_mm_hmx_solve_2d_params_glu(HTP_MM_KERNEL_HMX_F16_2D, wtype, ne00_padded, ne01_padded, m_for_solver_padded, cost_m, n_hvx, pipeline, aligned_tile_size, res_out_elem_size, scale_size, norm_size, vtcm_budget, &m_chunk, &n_chunk, &act_hvx_selected, &vtcm_size)) {
                         return false;
@@ -933,7 +939,7 @@ static bool htp_kparams_solve_hmx_mm(
                 }
             }
         } else if (!htp_mm_hmx_solve_2d_params_ex_scaled(solve_ktype, wtype, ne00_padded, m_id_rows, ne01_padded, m_for_solver_padded, cost_m, n_hvx, pipeline, is_matmul_id, aligned_tile_size, bias_size, scale_size, norm_size, res_in_elem_size, res_out_elem_size, vtcm_budget, &m_chunk, &n_chunk, &act_hvx_selected, &vtcm_size)) {
-            if (htp_mm_kernel_is_hmx_w8a8(kernel_type) && !(needs_scale && !has_fused_scale)) {
+            if (has_hmx_fp16 && htp_mm_kernel_is_hmx_w8a8(kernel_type) && !(needs_scale && !has_fused_scale)) {
                 kernel_type = f16_kernel_type;
                 if (!htp_mm_hmx_solve_2d_params_ex_scaled(HTP_MM_KERNEL_HMX_F16_2D, wtype, ne00_padded, m_id_rows, ne01_padded, m_for_solver_padded, cost_m, n_hvx, pipeline, is_matmul_id, aligned_tile_size, bias_size, scale_size, norm_size, res_in_elem_size, res_out_elem_size, vtcm_budget, &m_chunk, &n_chunk, &act_hvx_selected, &vtcm_size)) {
                     return false;
@@ -3195,7 +3201,7 @@ static bool htp_kparams_solve_ssm_scan(
     }
 
     const bool can_use_hmx = (opt_ssm_select >= 2) &&
-                             (htp_session_n_hmx(sess) > 0) &&
+                             htp_session_hmx_fp16(sess) &&
                              (n_tokens >= HTP_SSM_SCAN_HMX_TOKEN_TILE) &&
                              (n_a == 1) &&
                              (K == 1) &&
@@ -5060,7 +5066,7 @@ static bool htp_kparams_conv2d_win(
     const struct ggml_tensor * dst,
     struct htp_conv2d_kernel_params * kp
 ) {
-    if (htp_session_n_hmx(sess) == 0) {
+    if (!htp_session_hmx_fp16(sess)) {
         return false;
     }
 
@@ -5369,7 +5375,7 @@ static bool htp_kparams_conv2d_tiled(
     const struct ggml_tensor * dst,
     struct htp_conv2d_kernel_params * kp
 ) {
-    if (htp_session_n_hmx(sess) == 0) {
+    if (!htp_session_hmx_fp16(sess)) {
         return false;
     }
 
@@ -6204,7 +6210,7 @@ static bool htp_kparams_solve_lightning_indexer_impl(
     kparams->div_n_head = init_fastdiv_values(n_head);
     kparams->div_m_ne3  = init_fastdiv_values((uint32_t) m->ne[3]);
 
-    if (opt_li_select >= 2 && htp_session_n_hmx(sess) > 0 && D % HMX_FP16_TILE_N_COLS == 0) {
+    if (opt_li_select >= 2 && htp_session_hmx_fp16(sess) && D % HMX_FP16_TILE_N_COLS == 0) {
         const uint32_t n_hvx     = htp_session_n_hvx(sess);
         const uint32_t n_stream  = q->ne[3];
         const uint32_t n_dot     = D / HMX_FP16_TILE_N_COLS;
