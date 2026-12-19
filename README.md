@@ -1,3 +1,7 @@
+> **Accord Mobile Experimental Fork (`accord-engine-experimental-mobile`)**: Best-effort, out-of-process [`Accord`](https://github.com/X8Z-poker/Accord) `ACRD 0.6.0` (C-ABI v4) mobile stage and Expert Fabric worker plugin built on [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp) (MIT License), isolating Qualcomm Hexagon HTP `v73` fixes and load-time weight transcoding (`--hexagon-transcode`) from the zero-diff [`accord-engine-llamacpp`](https://github.com/X8Z-poker/accord-engine-llamacpp) plugin.
+> See [`ACCORD_PLUGIN_README.md`](ACCORD_PLUGIN_README.md) (English) / [`ACCORD_PLUGIN_README.ja.md`](ACCORD_PLUGIN_README.ja.md) (日本語) for CLI options, environment variables, and Android build requirements, and [`LICENSE`](LICENSE) for the MIT license notice.
+> The upstream `llama.cpp` README is preserved below for reference.
+
 # llama.cpp
 
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
